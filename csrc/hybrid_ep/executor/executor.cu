@@ -2,23 +2,83 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 #include "executor.cuh"
+#include <vector>
+#include <cstdint>
 
 Executor::Executor(int local_rank, int node_rank, std::string base_path, std::string comm_id, bool load_cached_kernels) : local_rank(local_rank), node_rank(node_rank), kernel_cache(node_rank, local_rank, base_path, comm_id, load_cached_kernels) {}  
+
+void * Executor::allgather_routing_map(
+    CustomAllgather &allgather_obj,
+    HybridEpConfigInstance config,
+    torch::Tensor local_routing_map,
+    py::object process_group
+){
+    auto num_of_expert = local_routing_map.size(-1);
+    assert(num_of_expert == config.num_of_experts_per_rank * config.num_of_ranks_per_node * config.num_of_nodes);
+
+    // At inter-node case, we will use NCCL allgather
+    if(config.num_of_nodes > 1) {
+        auto torch_distributed = py::module_::import("torch.distributed");
+        auto global_routing_map = torch::from_blob(
+            allgather_obj.get_output_buffer(), 
+            {   
+                config.max_num_of_tokens_per_rank * config.num_of_ranks_per_node * config.num_of_nodes, 
+                num_of_expert
+            }, 
+            torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA)
+        );
+        torch_distributed.attr("all_gather_into_tensor")(global_routing_map, local_routing_map, process_group);
+    } else { // At intra-node case, we will use custom allgather
+        allgather_obj.launch(local_routing_map, /*NUM_OF_SMS=*/32, at::cuda::getCurrentCUDAStream());
+        cudaDeviceSynchronize();
+        
+        // Debug: print allgather result
+        {
+            int num_tokens = config.max_num_of_tokens_per_rank * config.num_of_ranks_per_node;
+            printf("Inner rank %d num_tokens %d = %d * %d\n", this->local_rank, num_tokens, config.max_num_of_tokens_per_rank, config.num_of_ranks_per_node);
+            int num_experts = num_of_expert;
+            int total_size = num_tokens * num_experts;
+            
+            // Copy result to host (use uint8_t instead of bool, as std::vector<bool> is bit-packed)
+            std::vector<uint8_t> host_result(total_size);
+            cudaMemcpy(host_result.data(), allgather_obj.get_output_buffer(), 
+                       total_size * sizeof(uint8_t), cudaMemcpyDeviceToHost);
+            
+            printf("\n[Rank %d] Allgather result (shape: %d x %ld):\n", 
+                   local_rank, num_tokens, num_experts);
+            
+            // Print first few rows and columns
+            int print_rows = std::min(num_tokens, 8);
+            int print_cols = std::min((int)num_experts, 16);
+            for (int i = 0; i < print_rows; i++) {
+                printf("  Row %3d: ", i);
+                for (int j = 0; j < print_cols; j++) {
+                    printf("%d ", host_result[i * num_experts + j] ? 1 : 0);
+                }
+                if (print_cols < (int)num_experts) printf("...");
+                printf("\n");
+            }
+            if (print_rows < num_tokens) printf("  ... (%d more rows)\n", num_tokens - print_rows);
+            printf("\n");
+
+            fflush(stdout);
+        }
+    }
+
+    return allgather_obj.get_output_buffer();
+}
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 Executor::metadata_preprocess_core(
     HybridEpConfigInstance config, 
     hybrid_ep::tmp_state_t *preprocessing_tmp,
-    torch::Tensor global_routing_map,
+    void * global_routing_map_ptr,
     int num_of_tokens_per_rank,
     bool non_blocking
 ) {
   nvtxRangePushA("metadata_preprocess_core in hybrid-ep");
   // padding for the routing map
   const int rdma_to_attn_map_size_per_node = (((num_of_tokens_per_rank - 1) / 16) + 1) * 16;
-
-  auto num_of_expert = global_routing_map.size(-1);
-  assert(num_of_expert == config.num_of_experts_per_rank * config.num_of_ranks_per_node * config.num_of_nodes);
 
   // Construt the output tensor of the metadata preprocessing kernel.
   auto sparse_to_dense_map =
@@ -44,7 +104,7 @@ Executor::metadata_preprocess_core(
       torch::dtype(torch::kBool).device(torch::kCUDA));
   
   kernel_cache.run_proprecess_kernel(
-      config, global_routing_map.data_ptr<bool>(), preprocessing_tmp,
+      config, (bool*)global_routing_map_ptr, preprocessing_tmp,
       sparse_to_dense_map.data_ptr<int32_t>(),
       rdma_to_attn_map.data_ptr<bool>(), attn_to_rdma_map.data_ptr<bool>(),
       num_of_tokens_for_experts.data_ptr<int32_t>(),

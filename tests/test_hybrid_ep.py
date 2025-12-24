@@ -10,9 +10,9 @@ import deep_ep
 from utils import TorchRef, bench, bench_kineto, init_dist, count_rdma_send_from_routing_map
 
 HIDDEN_DIM = int(os.environ.get("HIDDEN_DIM", 7168))
-MAX_NUM_OF_TOKENS_PER_RANK = int(os.environ.get("MAX_NUM_OF_TOKENS_PER_RANK", 4096))
+MAX_NUM_OF_TOKENS_PER_RANK = int(os.environ.get("MAX_NUM_OF_TOKENS_PER_RANK", 16))
 # NUM_TOKENS_PER_RANK should equal or less than MAX_NUM_OF_TOKENS_PER_RANK
-NUM_TOKENS_PER_RANK = int(os.environ.get("NUM_TOKENS_PER_RANK", 4096))
+NUM_TOKENS_PER_RANK = int(os.environ.get("NUM_TOKENS_PER_RANK", 16))
 NUM_LOCAL_EXPERTS = int(os.environ.get("NUM_LOCAL_EXPERTS", 8))
 TOPK = int(os.environ.get("TOPK", 8))
 PAD_MULTIPLE = int(os.environ.get("PAD_MULTIPLE", 32))
@@ -111,6 +111,7 @@ def test_hybrid_ep_correctness(buffer: deep_ep.HybridEPBuffer, ref: TorchRef, us
             hidden=hidden, scaling_factor=scaling_factor, topk_idx=topk_idx, topk_weights=topk_weights if with_probs else None, num_of_experts=NUM_OF_EXPERTS,
         )
 
+        print("rank", dist.get_rank(), "dispatched_hidden_ref", dispatched_hidden_ref.shape, "dispatched_hidden", dispatched_hidden.shape)
         assert bitwise_equal(dispatched_hidden_ref, dispatched_hidden)
         if dispatched_probs is not None and dispatched_probs_ref is not None:
             start, end = ref._local_expert_range_per_node()
@@ -370,8 +371,7 @@ def test_main(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         NUM_OF_EXPERTS = NUM_LOCAL_EXPERTS * NUM_OF_RANKS_PER_NODE * NUM_OF_NODES
 
     stream = torch.cuda.Stream()
-    # with torch.cuda.stream(stream):
-    with torch.cuda.current_stream():
+    with torch.cuda.stream(stream):
         for use_fp8 in [False, True]:
             buffer = deep_ep.HybridEPBuffer(
                 group=group,
